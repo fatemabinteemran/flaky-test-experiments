@@ -1,0 +1,1192 @@
+name: Skyvern High-Volume Full-Suite Runner (Step 27)
+
+run-name: Skyvern Step 27 - Batch ${{ inputs.first_run_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      first_run_number:
+        description: "First run number: 307, 371, 435, 499..."
+        type: number
+        required: true
+        default: 307
+
+      per_run_limit_minutes:
+        description: "Time budget for each full suite"
+        type: number
+        required: true
+        default: 65
+
+      confirm_public_release:
+        description: "I confirm the research logs may be archived in a public GitHub Release"
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skyvern-step27-batch-${{ inputs.first_run_number }}
+  cancel-in-progress: false
+
+env:
+  EXPECTED_SHA: dca0f98fe76cbb4bb0e7824c53dffe8a26ac68fb
+  FIRST_RUN_NUMBER: ${{ inputs.first_run_number }}
+  PER_RUN_LIMIT_MINUTES: ${{ inputs.per_run_limit_minutes }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+
+  plan:
+    name: Check existing backups and plan missing runs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+      saved: ${{ steps.plan.outputs.saved }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      last: ${{ steps.plan.outputs.last }}
+
+    steps:
+
+      - name: Validate input and detect archived repetitions
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIRM_PUBLIC: ${{ inputs.confirm_public_release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args], text=True
+              ).strip()
+
+          first = int(os.environ["FIRST_RUN_NUMBER"])
+          limit = int(os.environ["PER_RUN_LIMIT_MINUTES"])
+          repo = os.environ["GH_REPO"]
+          sha = os.environ["EXPECTED_SHA"]
+
+          require(
+              os.environ["CONFIRM_PUBLIC"].lower() == "true",
+              "Public archive confirmation is required."
+          )
+
+          require(
+              307 <= first <= 5000
+              and (first - 307) % 64 == 0,
+              "Use aligned batch starts: 307, 371, 435..."
+          )
+
+          require(
+              30 <= limit <= 65,
+              "Time limit must be between 30 and 65 minutes."
+          )
+
+          last = min(first + 63, 5000)
+
+          tag = (
+              f"skyvern-step27-raw-evidence-"
+              f"{first:04d}-{last:04d}"
+          )
+
+          tags = gh(
+              "api", "--paginate",
+              f"repos/{repo}/releases?per_page=100",
+              "--jq", ".[].tag_name"
+          ).splitlines()
+
+          saved = set()
+
+          if tag in tags:
+              release = json.loads(gh(
+                  "release", "view", tag,
+                  "--repo", repo,
+                  "--json", "assets"
+              ))
+
+              names = {
+                  a["name"] for a in release["assets"]
+              }
+
+              expected_files = []
+
+              for n in range(first, last + 1):
+                  name = f"run-{n:04d}.zip"
+                  checksum = name + ".sha256"
+
+                  if name in names or checksum in names:
+                      require(
+                          name in names and checksum in names,
+                          f"Partial backup for run {n}. "
+                          "Recover the previous archive job first."
+                      )
+                      expected_files.append((n, name))
+
+              if expected_files:
+                  folder = Path("existing")
+                  folder.mkdir(exist_ok=True)
+
+                  gh(
+                      "release", "download", tag,
+                      "--repo", repo,
+                      "--pattern", "run-*.zip*",
+                      "--dir", str(folder)
+                  )
+
+                  for n, name in expected_files:
+                      archive = folder / name
+
+                      expected = (
+                          folder / (name + ".sha256")
+                      ).read_text().split()[0]
+
+                      actual = hashlib.sha256(
+                          archive.read_bytes()
+                      ).hexdigest()
+
+                      require(
+                          expected == actual,
+                          f"Checksum mismatch: {n}"
+                      )
+
+                      with zipfile.ZipFile(archive) as z:
+                          require(
+                              z.testzip() is None,
+                              f"Corrupt archive: {n}"
+                          )
+
+                          manifest = json.loads(
+                              z.read("evidence_manifest.json")
+                          )
+
+                          require(
+                              manifest["valid"] is True
+                              and manifest["run_number"] == n
+                              and manifest["source_commit"] == sha,
+                              f"Invalid archived run: {n}"
+                          )
+
+                      saved.add(n)
+
+          matrix = []
+
+          for shard in range(16):
+              slots = []
+
+              for slot in range(4):
+                  n = first + shard * 4 + slot
+
+                  if n <= last and n not in saved:
+                      slots.append(str(slot))
+
+              if slots:
+                  matrix.append({
+                      "shard": shard,
+                      "slots": "".join(slots)
+                  })
+
+          has_work = bool(matrix)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(
+                  "matrix=" + json.dumps({
+                      "include": matrix or [
+                          {"shard": 0, "slots": ""}
+                      ]
+                  }) + "\n"
+              )
+              f.write(
+                  f"has_work={str(has_work).lower()}\n"
+              )
+              f.write(
+                  f"saved={json.dumps(sorted(saved))}\n"
+              )
+              f.write(f"release_tag={tag}\n")
+              f.write(f"last={last}\n")
+
+          print("Batch:", first, "-", last)
+          print("Already archived:", sorted(saved))
+          print("Missing repetitions:",
+                last - first + 1 - len(saved))
+          print("Execution matrix:", matrix)
+          PY
+
+
+  repeated-suite:
+    name: Shard ${{ matrix.shard }} - high-volume suites
+    needs: plan
+    if: ${{ needs.plan.outputs.has_work == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    env:
+      RESEARCH_ROOT: ${{ github.workspace }}/suite_results
+      PYTHONPATH: ${{ github.workspace }}/research_tools
+      SHARD_NUMBER: ${{ matrix.shard }}
+      CI: 'true'
+      PYTHONUNBUFFERED: '1'
+      PYTHONFAULTHANDLER: '1'
+
+    steps:
+
+      - name: Checkout existing research workflow
+        uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+
+      - name: Checkout exact Skyvern commit
+        uses: actions/checkout@v4
+        with:
+          repository: Skyvern-AI/skyvern
+          ref: dca0f98fe76cbb4bb0e7824c53dffe8a26ac68fb
+          path: source
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify source and install locked dependencies
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          mkdir -p "$RESEARCH_ROOT"
+          mkdir -p "$GITHUB_WORKSPACE/research_tools"
+          python -m pip install 'uv==0.13.9'
+          timeout 900s uv sync --locked --extra server --group dev --python "$(command -v python)"
+          uv run --no-sync python -m pytest --version
+
+      - name: Reuse original Step 20 recorder and runner
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap
+
+          original = Path(
+              "control/.github/workflows/"
+              "20-skyvern-parallel-full-suite.yml"
+          )
+
+          lines = original.read_text(
+              encoding="utf-8-sig"
+          ).splitlines()
+
+          def extract_step(name):
+              marker = "      - name: " + name
+
+              start = lines.index(marker)
+
+              header = next(
+                  i for i in range(start + 1, len(lines))
+                  if lines[i].strip() == "run: |"
+              )
+
+              end = next(
+                  (
+                      i for i in range(header + 1, len(lines))
+                      if lines[i].startswith("      - name:")
+                  ),
+                  len(lines)
+              )
+
+              return textwrap.dedent(
+                  "\n".join(lines[header + 1:end])
+              ) + "\n"
+
+          tools = Path("research_tools")
+
+          (tools / "create-original-runner.sh").write_text(
+              extract_step(
+                  "Create safe pytest recorder and full-suite runner"
+              )
+          )
+
+          (tools / "original-smoke-test.sh").write_text(
+              extract_step(
+                  "Smoke-test recorder against file-write monkeypatch"
+              )
+          )
+          PY
+
+          bash research_tools/create-original-runner.sh
+
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("research_tools/run_suite.py")
+          code = path.read_text()
+
+          def replace_once(old, new):
+              global code
+
+              if code.count(old) != 1:
+                  raise RuntimeError(
+                      f"Unexpected Step 20 source: {old}"
+                  )
+
+              code = code.replace(old, new, 1)
+
+          replace_once(
+              "run_number = first + 2 * shard + slot",
+              "run_number = first + 4 * shard + slot"
+          )
+
+          replace_once(
+              "slot not in (0, 1)",
+              "slot not in (0, 1, 2, 3)"
+          )
+
+          replace_once(
+              "'timeout_minutes': limit,",
+              """'timeout_minutes': limit,
+              'runner_protocol': 'step27_four_suites_v1',
+              'prior_suite_attempts_in_checkout': int(
+                  os.environ['PREVIOUS_SUITE_ATTEMPTS']
+              ),
+              'recorder_sha256': hashlib.sha256(
+                  (workspace / 'research_tools' /
+                   'research_parallel_recorder.py').read_bytes()
+              ).hexdigest(),
+              'runner_code_sha256': hashlib.sha256(
+                  Path(__file__).read_bytes()
+              ).hexdigest(),"""
+          )
+
+          compile(code, str(path), "exec")
+          path.write_text(code)
+
+          print("Original runner successfully adapted.")
+          PY
+
+          (
+            cd source
+            export RESEARCH_OUTPUT="$RESEARCH_ROOT/smoke"
+            bash "$GITHUB_WORKSPACE/research_tools/original-smoke-test.sh"
+          )
+
+          echo 0 > "$RESEARCH_ROOT/attempt-count.txt"
+
+          cat > research_tools/run-slot.sh <<'SH'
+          set -euo pipefail
+
+          PREVIOUS_SUITE_ATTEMPTS="$(cat "$RESEARCH_ROOT/attempt-count.txt")"
+          export PREVIOUS_SUITE_ATTEMPTS
+
+          echo "$((PREVIOUS_SUITE_ATTEMPTS + 1))" \
+            > "$RESEARCH_ROOT/attempt-count.txt"
+
+          python research_tools/run_suite.py
+
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          slot = os.environ["SLOT"]
+
+          summary = json.loads((
+              Path(os.environ["RESEARCH_ROOT"])
+              / f"slot{slot}"
+              / "suite-summary.json"
+          ).read_text())
+
+          if summary["complete_suite_run"] is not True:
+              raise RuntimeError(
+                  "Incomplete suite repetition; preserve raw evidence."
+              )
+          PY
+          SH
+
+      - name: Full-suite repetition 1
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(matrix.slots, '0') }}
+        env:
+          SLOT: '0'
+        run: bash research_tools/run-slot.sh
+
+      - name: Save repetition 1
+        if: ${{ always() && steps.prepare.outcome == 'success' && contains(matrix.slots, '0') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyvern-step27-shard${{ matrix.shard }}-slot0-${{ github.run_id }}-${{ github.run_attempt }}
+          path: suite_results/slot0/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Full-suite repetition 2
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(matrix.slots, '1') }}
+        env:
+          SLOT: '1'
+        run: bash research_tools/run-slot.sh
+
+      - name: Save repetition 2
+        if: ${{ always() && steps.prepare.outcome == 'success' && contains(matrix.slots, '1') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyvern-step27-shard${{ matrix.shard }}-slot1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: suite_results/slot1/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Full-suite repetition 3
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(matrix.slots, '2') }}
+        env:
+          SLOT: '2'
+        run: bash research_tools/run-slot.sh
+
+      - name: Save repetition 3
+        if: ${{ always() && steps.prepare.outcome == 'success' && contains(matrix.slots, '2') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyvern-step27-shard${{ matrix.shard }}-slot2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: suite_results/slot2/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Full-suite repetition 4
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(matrix.slots, '3') }}
+        env:
+          SLOT: '3'
+        run: bash research_tools/run-slot.sh
+
+      - name: Save repetition 4
+        if: ${{ always() && steps.prepare.outcome == 'success' && contains(matrix.slots, '3') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyvern-step27-shard${{ matrix.shard }}-slot3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: suite_results/slot3/
+          retention-days: 90
+          if-no-files-found: warn
+
+
+  archive:
+    name: Validate and automatically archive research evidence
+    needs: [plan, repeated-suite]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    permissions:
+      contents: write
+      actions: read
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      LAST_RUN_NUMBER: ${{ needs.plan.outputs.last }}
+      PREVIOUSLY_SAVED: ${{ needs.plan.outputs.saved }}
+
+    steps:
+
+      - name: Create release if required
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tags="$(gh api --paginate \
+            "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[].tag_name')"
+
+          if ! grep -Fxq "$RELEASE_TAG" <<< "$tags"; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GH_REPO" \
+              --target "$GITHUB_SHA" \
+              --title "Skyvern Step 27 Raw Evidence - Runs $FIRST_RUN_NUMBER-$LAST_RUN_NUMBER" \
+              --notes "Original GitHub Actions research evidence. Includes validated complete repetitions and separately identified incomplete attempts." \
+              --prerelease
+          fi
+
+      - name: Download validate and preserve original evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import csv
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+
+          from collections import Counter, defaultdict
+          from pathlib import Path
+
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          source = os.environ["GITHUB_RUN_ID"]
+          sha = os.environ["EXPECTED_SHA"]
+
+          first = int(os.environ["FIRST_RUN_NUMBER"])
+          last = int(os.environ["LAST_RUN_NUMBER"])
+
+          expected = set(range(first, last + 1))
+
+          saved = set(
+              json.loads(os.environ["PREVIOUSLY_SAVED"])
+          )
+
+          seen = set(saved)
+          problems = []
+          diagnostics = []
+
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def gh(*args):
+              return subprocess.check_output(
+                  ["gh", *args], text=True
+              ).strip()
+
+          def digest(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(
+                      f, "sha256"
+                  ).hexdigest()
+
+          def read_jsonl(path):
+              return [
+                  json.loads(line)
+                  for line in path.read_text(
+                      encoding="utf-8"
+                  ).splitlines()
+                  if line.strip()
+              ]
+
+          def read_csv(path):
+              with path.open(
+                  encoding="utf-8", newline=""
+              ) as f:
+                  return list(csv.DictReader(f))
+
+          def validate(folder, number):
+
+              summary = json.loads(
+                  (folder / "suite-summary.json").read_text()
+              )
+
+              config = json.loads(
+                  (folder / "run-config.json").read_text()
+              )
+
+              require(
+                  summary["complete_suite_run"] is True,
+                  "Suite is incomplete"
+              )
+
+              require(
+                  int(summary["run_number"]) == number
+                  and int(config["run_number"]) == number,
+                  "Run number mismatch"
+              )
+
+              require(
+                  config["source_commit"] == sha,
+                  "Source commit mismatch"
+              )
+
+              require(
+                  config["runner_protocol"]
+                  == "step27_four_suites_v1",
+                  "Runner protocol mismatch"
+              )
+
+              require(
+                  summary["inventory_verified"] is True
+                  and summary["timed_out"] is False
+                  and summary["pytest_exit_code"] in (0, 1),
+                  "Invalid execution status"
+              )
+
+              require(
+                  summary["bad_jsonl_lines"] == 0,
+                  "Damaged phase or collection journal"
+              )
+
+              require(
+                  (folder / "full-suite-pytest.log").is_file()
+                  and (folder / "full-suite-pytest.log")
+                      .stat().st_size > 0,
+                  "Original pytest log missing"
+              )
+
+              ids = read_jsonl(
+                  folder / "collected-nodeids.jsonl"
+              )
+
+              reports = read_jsonl(
+                  folder / "phase-reports.jsonl"
+              )
+
+              rows = read_csv(
+                  folder / "outcomes-long.csv"
+              )
+
+              require(
+                  len(ids) == len(rows) == 35776,
+                  "Incorrect inventory size"
+              )
+
+              require(
+                  len(set(ids)) == 35776,
+                  "Duplicate collected test IDs"
+              )
+
+              phases = defaultdict(list)
+
+              for r in reports:
+                  require(
+                      r["outcome"] in (
+                          "passed", "failed", "skipped"
+                      ),
+                      "Unexpected pytest phase outcome"
+                  )
+
+                  phases[r["nodeid"]].append(r)
+
+              require(
+                  set(phases).issubset(set(ids)),
+                  "Unexpected phase-report test IDs"
+              )
+
+              prefix = (
+                  "tests/unit/browser_extension/test_relay.py::"
+                  "test_client_nonce_must_be_unpadded_base64url_for_exactly_32_bytes["
+              )
+
+              fixed = {
+                  prefix + p + "]" for p in (
+                      "short",
+                      "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+                      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"
+                  )
+              }
+
+              normalized = [
+                  "tests/" + n if n.startswith("unit/") else n
+                  for n in ids
+              ]
+
+              require(
+                  len(set(normalized)) == 35776,
+                  "Duplicate normalized test IDs"
+              )
+
+              dynamic = [
+                  n for n in normalized
+                  if n.startswith(prefix) and n not in fixed
+              ]
+
+              stable = sorted(
+                  n for n in normalized
+                  if n not in set(dynamic)
+              )
+
+              stable_sha = hashlib.sha256(
+                  json.dumps(
+                      stable, ensure_ascii=False
+                  ).encode()
+              ).hexdigest()
+
+              require(
+                  len(dynamic) == 3
+                  and len(stable) == 35773
+                  and stable_sha ==
+                  "ceaf5226500a321838b802cac833522347f54e483911b7f490cf62243ca211fa",
+                  "Stable inventory mismatch"
+              )
+
+              require(
+                  config["stable_inventory_sha256"]
+                  == stable_sha,
+                  "Inventory fingerprint mismatch"
+              )
+
+              counts = Counter()
+              canonical_ids = set()
+              dynamic_index = 0
+
+              for raw, normalized_id, row in zip(
+                  ids, normalized, rows
+              ):
+                  canonical = normalized_id
+
+                  if normalized_id in dynamic:
+                      dynamic_index += 1
+                      canonical = (
+                          prefix
+                          + f"generated-param-slot-{dynamic_index}]"
+                      )
+
+                  require(
+                      row["test_id"] == canonical
+                      and row["actual_pytest_nodeid"] == raw,
+                      "Outcome test ID mismatch"
+                  )
+
+                  require(
+                      canonical not in canonical_ids,
+                      "Duplicate canonical outcome ID"
+                  )
+
+                  canonical_ids.add(canonical)
+
+                  require(
+                      row["sha"] == sha
+                      and int(row["run_number"]) == number
+                      and row["setting"] == "full_suite",
+                      "Outcome metadata mismatch"
+                  )
+
+                  require(
+                      row["config_sha256"]
+                      == config["config_sha256"],
+                      "Configuration mismatch"
+                  )
+
+                  records = phases[raw]
+
+                  if any(
+                      r["outcome"] == "failed"
+                      for r in records
+                  ):
+                      value = "0"
+
+                  elif any(
+                      r["outcome"] == "skipped"
+                      for r in records
+                  ):
+                      value = "S"
+
+                  elif all(
+                      any(
+                          r["phase"] == phase
+                          and r["outcome"] == "passed"
+                          for r in records
+                      )
+                      for phase in (
+                          "setup", "call", "teardown"
+                      )
+                  ):
+                      value = "1"
+
+                  else:
+                      value = "N"
+
+                  require(
+                      row["outcome"] == value,
+                      f"Phase/CSV mismatch: {raw}"
+                  )
+
+                  counts[value] += 1
+
+              require(
+                  counts["N"] == 0,
+                  "Missing test outcomes"
+              )
+
+              for status, field in {
+                  "1": "passed",
+                  "0": "failed",
+                  "S": "skipped",
+                  "N": "missing"
+              }.items():
+                  require(
+                      counts[status] == summary[field],
+                      "Summary count mismatch"
+                  )
+
+              wide = read_csv(
+                  folder / "partial-wide.csv"
+              )
+
+              failures = read_csv(
+                  folder / "failure-summary.csv"
+              )
+
+              require(
+                  len(wide) == len(failures) == len(rows),
+                  "Wide or failure CSV size mismatch"
+              )
+
+              for row, w, f in zip(
+                  rows, wide, failures
+              ):
+                  require(
+                      w["test_id"] == row["test_id"]
+                      and w["sha"] == sha
+                      and w[f"run_{number}"]
+                          == row["outcome"],
+                      "Wide CSV mismatch"
+                  )
+
+                  failed = row["outcome"] == "0"
+
+                  require(
+                      f["test_name"] == row["test_id"]
+                      and int(f["fail_runs_count"])
+                          == int(failed)
+                      and f["first_failing_run"]
+                          == (str(number) if failed else "")
+                      and f["all_failing_runs"]
+                          == (str(number) if failed else ""),
+                      "Failure summary mismatch"
+                  )
+
+              return {
+                  "passed": counts["1"],
+                  "failed": counts["0"],
+                  "skipped": counts["S"],
+                  "missing": counts["N"],
+                  "config_sha256": config["config_sha256"]
+              }
+
+          release = json.loads(gh(
+              "release", "view", tag,
+              "--repo", repo,
+              "--json", "assets"
+          ))
+
+          asset_names = {
+              a["name"] for a in release["assets"]
+          }
+
+          output = Path("archives")
+          output.mkdir(exist_ok=True)
+
+          def publish(folder, manifest, name):
+
+              archive = output / name
+
+              manifest["original_files"] = [
+                  {
+                      "file": str(p.relative_to(folder)),
+                      "sha256": digest(p),
+                      "bytes": p.stat().st_size
+                  }
+                  for p in sorted(folder.rglob("*"))
+                  if p.is_file()
+              ]
+
+              with zipfile.ZipFile(
+                  archive, "w",
+                  compression=zipfile.ZIP_DEFLATED,
+                  compresslevel=6
+              ) as z:
+
+                  for p in sorted(folder.rglob("*")):
+                      if p.is_file():
+                          z.write(
+                              p,
+                              "Original_Artifacts/"
+                              + str(p.relative_to(folder))
+                          )
+
+                  z.writestr(
+                      "evidence_manifest.json",
+                      json.dumps(manifest, indent=2)
+                  )
+
+              with zipfile.ZipFile(archive) as z:
+                  require(
+                      z.testzip() is None,
+                      "Local archive integrity failure"
+                  )
+
+              if name not in asset_names:
+                  gh(
+                      "release", "upload", tag,
+                      str(archive), "--repo", repo
+                  )
+                  asset_names.add(name)
+
+              # Download the actual published ZIP and verify it.
+              with tempfile.TemporaryDirectory() as tmp:
+
+                  gh(
+                      "release", "download", tag,
+                      "--repo", repo,
+                      "--pattern", name,
+                      "--dir", tmp
+                  )
+
+                  remote = Path(tmp) / name
+
+                  with zipfile.ZipFile(remote) as z:
+                      require(
+                          z.testzip() is None,
+                          "Remote archive integrity failure"
+                      )
+
+                      remote_manifest = json.loads(
+                          z.read("evidence_manifest.json")
+                      )
+
+                      for key in (
+                          "run_number",
+                          "valid",
+                          "source_commit",
+                          "source_artifact",
+                          "original_files"
+                      ):
+                          require(
+                              remote_manifest[key]
+                              == manifest[key],
+                              "Existing backup differs; "
+                              "refusing to overwrite"
+                          )
+
+                      for record in manifest["original_files"]:
+                          content = z.read(
+                              "Original_Artifacts/"
+                              + record["file"]
+                          )
+
+                          require(
+                              hashlib.sha256(content).hexdigest()
+                              == record["sha256"],
+                              "Archived file checksum mismatch"
+                          )
+
+                  actual = digest(remote)
+
+              checksum_name = name + ".sha256"
+              checksum = output / checksum_name
+
+              checksum.write_text(
+                  f"{actual}  {name}\n"
+              )
+
+              if checksum_name not in asset_names:
+                  gh(
+                      "release", "upload", tag,
+                      str(checksum), "--repo", repo
+                  )
+                  asset_names.add(checksum_name)
+
+              with tempfile.TemporaryDirectory() as tmp:
+                  gh(
+                      "release", "download", tag,
+                      "--repo", repo,
+                      "--pattern", checksum_name,
+                      "--dir", tmp
+                  )
+
+                  recorded = (
+                      Path(tmp) / checksum_name
+                  ).read_text().split()[0]
+
+                  require(
+                      recorded == actual,
+                      "Published checksum mismatch"
+                  )
+
+          artifact_list = gh(
+              "api", "--paginate",
+              f"repos/{repo}/actions/runs/{source}/artifacts?per_page=100",
+              "--jq", ".artifacts[] | @json"
+          )
+
+          artifacts = [
+              json.loads(line)
+              for line in artifact_list.splitlines()
+              if line.strip()
+          ]
+
+          pattern = re.compile(
+              r"skyvern-step27-shard(\d+)-slot(\d+)-(\d+)-(\d+)"
+          )
+
+          for artifact in artifacts:
+
+              name = artifact["name"]
+              match = pattern.fullmatch(name)
+
+              if not match:
+                  continue
+
+              shard, slot, workflow, attempt = map(
+                  int, match.groups()
+              )
+
+              number = first + 4 * shard + slot
+
+              if (
+                  not 0 <= shard < 16
+                  or not 0 <= slot < 4
+                  or str(workflow) != source
+                  or number not in expected
+              ):
+                  problems.append(
+                      f"Unexpected artifact: {name}"
+                  )
+                  continue
+
+              if artifact["expired"]:
+                  problems.append(
+                      f"Expired artifact: {name}"
+                  )
+                  continue
+
+              folder = Path("original") / name
+              folder.mkdir(parents=True, exist_ok=True)
+
+              try:
+                  gh(
+                      "run", "download", source,
+                      "--repo", repo,
+                      "--name", name,
+                      "--dir", str(folder)
+                  )
+
+                  manifest = {
+                      "project": "Skyvern Python",
+                      "setting": "full_suite",
+                      "source_commit": sha,
+                      "run_number": number,
+                      "source_workflow_run_id": source,
+                      "source_workflow_attempt": attempt,
+                      "source_artifact": name,
+                      "source_artifact_id": artifact["id"],
+                      "valid": False
+                  }
+
+                  try:
+                      stats = validate(folder, number)
+
+                  except Exception as e:
+                      manifest["validation_error"] = str(e)
+
+                      publish(
+                          folder, manifest,
+                          f"diagnostic-{name}.zip"
+                      )
+
+                      diagnostics.append({
+                          "run_number": number,
+                          "reason": str(e)
+                      })
+
+                      continue
+
+                  if number in seen:
+
+                      manifest["validation_error"] = (
+                          "Duplicate complete attempt"
+                      )
+
+                      publish(
+                          folder, manifest,
+                          f"diagnostic-{name}.zip"
+                      )
+
+                      problems.append(
+                          f"Duplicate complete run {number}"
+                      )
+
+                      continue
+
+                  manifest["valid"] = True
+                  manifest["outcomes"] = stats
+
+                  publish(
+                      folder, manifest,
+                      f"run-{number:04d}.zip"
+                  )
+
+                  seen.add(number)
+                  saved.add(number)
+
+                  print(
+                      "VALIDATED AND BACKED UP:",
+                      number, stats, flush=True
+                  )
+
+              except Exception as e:
+                  problems.append(
+                      f"Run {number}: {e}"
+                  )
+
+          missing = sorted(expected - saved)
+
+          report = {
+              "first_run": first,
+              "last_run": last,
+              "expected_repetitions": len(expected),
+              "validated_and_backed_up": sorted(saved),
+              "saved_count": len(saved),
+              "missing_runs": missing,
+              "diagnostics": diagnostics,
+              "problems": problems,
+              "release_url": (
+                  f"https://github.com/{repo}/releases/tag/{tag}"
+              )
+          }
+
+          Path("batch-validation-summary.json").write_text(
+              json.dumps(report, indent=2)
+          )
+
+          print(json.dumps(report, indent=2))
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Step 27 Research Backup\n\n")
+              f.write(f"- Batch: {first}-{last}\n")
+              f.write(
+                  f"- Validated and backed up: "
+                  f"{len(saved)}/{len(expected)}\n"
+              )
+              f.write(f"- Missing runs: {missing}\n")
+              f.write(f"- Problems: {problems}\n")
+              f.write(
+                  f"- Release: {report['release_url']}\n"
+              )
+
+          if missing or problems:
+              raise SystemExit(
+                  "Batch incomplete. Review backup summary."
+              )
+
+          print("FULL BATCH VALIDATED AND ARCHIVED.")
+          PY
+
+      - name: Save final batch validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skyvern-Step27-Batch-Validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: batch-validation-summary.json
+          retention-days: 90
+          if-no-files-found: warn
