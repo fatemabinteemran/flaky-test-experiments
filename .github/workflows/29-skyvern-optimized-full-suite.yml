@@ -1,0 +1,457 @@
+name: Skyvern Optimized Full-Suite Runner (Step 29)
+
+run-name: Skyvern Step 29 - Batch ${{ inputs.first_run_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      first_run_number:
+        description: "First repetition: 1587, 1651, 1715..."
+        type: number
+        required: true
+        default: 1587
+
+      per_run_limit_minutes:
+        description: "Time budget per full suite"
+        type: number
+        required: true
+        default: 65
+
+      confirm_public_release:
+        description: "I confirm research logs may be archived in a public release"
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skyvern-step29-${{ inputs.first_run_number }}
+  cancel-in-progress: false
+
+env:
+  EXPECTED_SHA: dca0f98fe76cbb4bb0e7824c53dffe8a26ac68fb
+  FIRST_RUN_NUMBER: ${{ inputs.first_run_number }}
+  PER_RUN_LIMIT_MINUTES: ${{ inputs.per_run_limit_minutes }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+
+  plan:
+    name: Validate batch and prevent duplicate execution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      actions: read
+
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      last: ${{ steps.plan.outputs.last }}
+
+    steps:
+      - name: Prepare execution matrix
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIRM: ${{ inputs.confirm_public_release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          first = int(os.environ["FIRST_RUN_NUMBER"])
+          limit = int(os.environ["PER_RUN_LIMIT_MINUTES"])
+          repo = os.environ["GH_REPO"]
+          current = os.environ["GITHUB_RUN_ID"]
+
+          if os.environ["CONFIRM"].lower() != "true":
+              raise RuntimeError(
+                  "Public release confirmation required"
+              )
+
+          if not (
+              1587 <= first <= 5000
+              and (first - 1587) % 64 == 0
+          ):
+              raise RuntimeError(
+                  "Invalid batch start"
+              )
+
+          if not 30 <= limit <= 65:
+              raise RuntimeError(
+                  "Invalid execution time budget"
+              )
+
+          last = min(first + 63, 5000)
+
+          output = subprocess.check_output(
+              [
+                  "gh", "api", "--paginate",
+                  f"repos/{repo}/actions/workflows/"
+                  "29-skyvern-optimized-full-suite.yml/"
+                  "runs?per_page=100",
+                  "--jq", ".workflow_runs[] | @json"
+              ],
+              text=True
+          )
+
+          title = f"Skyvern Step 29 - Batch {first}"
+
+          for line in output.splitlines():
+              item = json.loads(line)
+
+              if (
+                  str(item["id"]) != current
+                  and item.get("display_title") == title
+              ):
+                  raise RuntimeError(
+                      "Existing dispatch detected. "
+                      "Review its evidence before restarting."
+                  )
+
+          matrix = []
+
+          for shard in range(16):
+              slots = "".join(
+                  str(slot)
+                  for slot in range(4)
+                  if first + 4 * shard + slot <= last
+              )
+
+              if slots:
+                  matrix.append({
+                      "shard": shard,
+                      "slots": slots
+                  })
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(
+                  "matrix="
+                  + json.dumps({"include": matrix})
+                  + "\n"
+              )
+              f.write(f"last={last}\n")
+
+          print("Batch:", first, "-", last)
+          print("Repetitions:", last - first + 1)
+          PY
+
+
+  repeated-suite:
+    name: Shard ${{ matrix.shard }} - optimized suites
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    env:
+      RESEARCH_ROOT: ${{ github.workspace }}/suite_results
+      PYTHONPATH: ${{ github.workspace }}/research_tools
+      SHARD_NUMBER: ${{ matrix.shard }}
+      CI: 'true'
+      PYTHONUNBUFFERED: '1'
+      PYTHONFAULTHANDLER: '1'
+
+    steps:
+
+      - name: Checkout existing research workflows
+        uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+
+      - name: Checkout exact Skyvern commit
+        uses: actions/checkout@v4
+        with:
+          repository: Skyvern-AI/skyvern
+          ref: dca0f98fe76cbb4bb0e7824c53dffe8a26ac68fb
+          path: source
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify source and install locked dependencies
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+          mkdir -p "$RESEARCH_ROOT"
+          mkdir -p "$GITHUB_WORKSPACE/research_tools"
+
+          python -m pip install 'uv==0.13.9'
+
+          timeout 900s uv sync --locked --extra server --group dev --python "$(command -v python)"
+
+          uv run --no-sync python -m pytest --version
+
+      - name: Reuse verified Step 27 execution protocol
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import textwrap
+
+          path = Path(
+              "control/.github/workflows/"
+              "27-skyvern-high-volume-full-suite.yml"
+          )
+
+          lines = path.read_text(
+              encoding="utf-8-sig"
+          ).splitlines()
+
+          marker = (
+              "      - name: "
+              "Reuse original Step 20 recorder and runner"
+          )
+
+          start = lines.index(marker)
+
+          header = next(
+              i for i in range(start + 1, len(lines))
+              if lines[i].strip() == "run: |"
+          )
+
+          end = next(
+              (
+                  i for i in range(header + 1, len(lines))
+                  if lines[i].startswith("      - name:")
+              ),
+              len(lines)
+          )
+
+          script = textwrap.dedent(
+              "\n".join(lines[header + 1:end])
+          ) + "\n"
+
+          Path(
+              "research_tools/prepare-step27.sh"
+          ).write_text(script)
+
+          print("Original Step 27 preparation extracted")
+          PY
+
+          bash research_tools/prepare-step27.sh
+
+      - name: Full-suite repetition 1
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(matrix.slots, '0') }}
+        env:
+          SLOT: '0'
+        run: bash research_tools/run-slot.sh
+
+      - name: Save repetition 1
+        if: ${{ always() && steps.prepare.outcome == 'success' && contains(matrix.slots, '0') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyvern-step29-shard${{ matrix.shard }}-slot0-${{ github.run_id }}-${{ github.run_attempt }}
+          path: suite_results/slot0/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Full-suite repetition 2
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(matrix.slots, '1') }}
+        env:
+          SLOT: '1'
+        run: bash research_tools/run-slot.sh
+
+      - name: Save repetition 2
+        if: ${{ always() && steps.prepare.outcome == 'success' && contains(matrix.slots, '1') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyvern-step29-shard${{ matrix.shard }}-slot1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: suite_results/slot1/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Full-suite repetition 3
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(matrix.slots, '2') }}
+        env:
+          SLOT: '2'
+        run: bash research_tools/run-slot.sh
+
+      - name: Save repetition 3
+        if: ${{ always() && steps.prepare.outcome == 'success' && contains(matrix.slots, '2') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyvern-step29-shard${{ matrix.shard }}-slot2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: suite_results/slot2/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Full-suite repetition 4
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(matrix.slots, '3') }}
+        env:
+          SLOT: '3'
+        run: bash research_tools/run-slot.sh
+
+      - name: Save repetition 4
+        if: ${{ always() && steps.prepare.outcome == 'success' && contains(matrix.slots, '3') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyvern-step29-shard${{ matrix.shard }}-slot3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: suite_results/slot3/
+          retention-days: 90
+          if-no-files-found: warn
+
+
+  archive:
+    name: Consolidated validation and automatic backup
+    needs: [plan, repeated-suite]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    permissions:
+      contents: write
+      actions: read
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: ${{ github.run_id }}
+      FIRST: ${{ inputs.first_run_number }}
+      CONFIRM: ${{ inputs.confirm_public_release }}
+
+    steps:
+
+      - name: Checkout existing recovery workflow
+        uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+
+      - name: Prepare optimized Step 28 backup system
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import textwrap
+
+          path = Path(
+              "control/.github/workflows/"
+              "28-skyvern-evidence-recovery.yml"
+          )
+
+          lines = path.read_text(
+              encoding="utf-8-sig"
+          ).splitlines()
+
+          start = lines.index(
+              "      - name: Recover existing artifacts without running tests"
+          )
+
+          header = next(
+              i for i in range(start + 1, len(lines))
+              if lines[i].strip() == "run: |"
+          )
+
+          end = next(
+              (
+                  i for i in range(header + 1, len(lines))
+                  if lines[i].startswith("      - name:")
+              ),
+              len(lines)
+          )
+
+          code = textwrap.dedent(
+              "\n".join(lines[header + 1:end])
+          ) + "\n"
+
+          replacements = [
+              (
+                  "meta['status']=='completed'",
+                  "meta['status'] in ('in_progress','completed')"
+              ),
+              (
+                  "/27-skyvern-high-volume-full-suite.yml",
+                  "/29-skyvern-optimized-full-suite.yml"
+              ),
+              (
+                  "skyvern-step27-shard",
+                  "skyvern-step29-shard"
+              ),
+              (
+                  "skyvern-step28-recovery-",
+                  "skyvern-step29-raw-evidence-"
+              ),
+              (
+                  "Skyvern Step 28 recovery",
+                  "Skyvern Step 29 backup"
+              ),
+              (
+                  "Source must be a completed Step 27 workflow",
+                  "Source must be a Step 29 workflow"
+              ),
+              (
+                  "307 <= first <= 5000 and (first-307)%64 == 0",
+                  "1587 <= first <= 5000 and (first-1587)%64 == 0"
+              )
+          ]
+
+          for old, new in replacements:
+              if old not in code:
+                  raise RuntimeError(
+                      "Unexpected Step 28 source: " + old
+                  )
+              code = code.replace(old, new)
+
+          old_tag = (
+              "tag = f'skyvern-step29-raw-evidence-"
+              "{first:04d}-{last:04d}-source-{source}'"
+          )
+
+          new_tag = (
+              "tag = f'skyvern-step29-raw-evidence-"
+              "{first:04d}-{last:04d}-source-{source}"
+              "-attempt-{os.environ[\"GITHUB_RUN_ATTEMPT\"]}'"
+          )
+
+          if old_tag not in code:
+              raise RuntimeError(
+                  "Unexpected release tag definition"
+              )
+
+          code = code.replace(old_tag, new_tag, 1)
+
+          Path("step29-backup.sh").write_text(code)
+
+          print("Consolidated recovery system prepared")
+          PY
+
+          bash -n step29-backup.sh
+
+      - name: Validate and archive original research evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash step29-backup.sh
+
+      - name: Save final batch validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skyvern-Step29-Validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: recovery-summary.json
+          retention-days: 90
+          if-no-files-found: warn
