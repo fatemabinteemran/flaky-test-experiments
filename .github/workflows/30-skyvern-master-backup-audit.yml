@@ -1,0 +1,470 @@
+name: Skyvern Master Backup Audit (Step 30)
+
+on:
+  workflow_dispatch:
+    inputs:
+      audit_range:
+        description: "Repetition range to audit"
+        type: choice
+        required: true
+        default: "1-1586"
+        options:
+          - "1-1586"
+          - "1-306"
+          - "307-498"
+          - "499-690"
+          - "691-1458"
+          - "1459-1586"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skyvern-master-backup-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      AUDIT_RANGE: ${{ inputs.audit_range }}
+      EXPECTED_SHA: dca0f98fe76cbb4bb0e7824c53dffe8a26ac68fb
+
+    steps:
+      - name: Audit existing research archives
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import csv
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import time
+          import urllib.request
+          import zipfile
+          from pathlib import Path
+
+          repo = os.environ["GH_REPO"]
+          sha = os.environ["EXPECTED_SHA"]
+          first, last = map(int, os.environ["AUDIT_RANGE"].split("-"))
+          expected = set(range(first, last + 1))
+
+          verified = {}
+          archive_records = []
+          errors = []
+
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def api(endpoint):
+              output = subprocess.check_output(
+                  ["gh", "api", "--paginate", endpoint,
+                   "--jq", ".[] | @json"],
+                  text=True
+              )
+              return [
+                  json.loads(x) for x in output.splitlines()
+                  if x.strip()
+              ]
+
+          def digest(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+
+          def download(asset, destination):
+              url = asset["browser_download_url"]
+
+              require(
+                  url.startswith(
+                      f"https://github.com/{repo}/releases/download/"
+                  ),
+                  "Unexpected asset download URL"
+              )
+
+              request = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "Skyvern-Research-Backup-Audit"}
+              )
+
+              with urllib.request.urlopen(request, timeout=90) as response:
+                  with destination.open("wb") as output:
+                      while True:
+                          chunk = response.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          output.write(chunk)
+
+              require(
+                  destination.stat().st_size == asset["size"],
+                  "Downloaded asset size mismatch"
+              )
+
+              time.sleep(0.5)
+
+          def verify_archive(tag, asset, checksum_asset):
+
+              with tempfile.TemporaryDirectory() as tmp:
+                  root = Path(tmp)
+                  archive = root / asset["name"]
+                  checksum = root / checksum_asset["name"]
+
+                  download(checksum_asset, checksum)
+                  download(asset, archive)
+
+                  recorded = checksum.read_text().split()[0]
+                  actual = digest(archive)
+
+                  require(
+                      actual == recorded,
+                      "Archive SHA-256 mismatch"
+                  )
+
+                  remote_digest = asset.get("digest")
+
+                  if remote_digest:
+                      require(
+                          remote_digest == "sha256:" + actual,
+                          "GitHub asset digest mismatch"
+                      )
+
+                  with zipfile.ZipFile(archive) as z:
+
+                      names = z.namelist()
+
+                      require(
+                          len(names) == len(set(names)),
+                          "Duplicate ZIP entries"
+                      )
+
+                      manifest = json.loads(
+                          z.read("evidence_manifest.json")
+                      )
+
+                      require(
+                          manifest["source_commit"] == sha,
+                          "Pinned commit mismatch"
+                      )
+
+                      files = manifest["original_files"]
+
+                      require(
+                          len(files) > 0,
+                          "Empty original evidence manifest"
+                      )
+
+                      listed = set()
+
+                      for record in files:
+                          name = "Original_Artifacts/" + record["file"]
+
+                          require(
+                              name not in listed,
+                              "Duplicate manifest file"
+                          )
+
+                          listed.add(name)
+
+                          h = hashlib.sha256()
+                          size = 0
+
+                          with z.open(name) as f:
+                              while True:
+                                  chunk = f.read(1024 * 1024)
+                                  if not chunk:
+                                      break
+                                  h.update(chunk)
+                                  size += len(chunk)
+
+                          require(
+                              h.hexdigest() == record["sha256"],
+                              f"Original file checksum mismatch: {name}"
+                          )
+
+                          require(
+                              size == record["bytes"],
+                              f"Original file size mismatch: {name}"
+                          )
+
+                      require(
+                          z.testzip() is None,
+                          "ZIP integrity check failed"
+                      )
+
+                      if "validated_runs" in manifest:
+                          runs = [
+                              int(r["run_number"])
+                              for r in manifest["validated_runs"]
+                          ]
+
+                          require(
+                              not manifest.get("missing_runs", []),
+                              "Missing runs in archive manifest"
+                          )
+
+                          require(
+                              not manifest.get("duplicate_complete_runs", []),
+                              "Duplicate executions in manifest"
+                          )
+
+                      else:
+                          require(
+                              manifest.get("valid") is True,
+                              "Unvalidated repetition"
+                          )
+
+                          runs = [int(manifest["run_number"])]
+
+                      require(
+                          len(runs) == len(set(runs)),
+                          "Duplicate run numbers within archive"
+                      )
+
+                  return runs, actual, len(files)
+
+          try:
+              releases = api(
+                  f"repos/{repo}/releases?per_page=100"
+              )
+
+              releases = {
+                  r["tag_name"]: r
+                  for r in releases
+                  if not r["draft"]
+              }
+
+              groups = [
+                  (1, 146, "step25"),
+                  (147, 210, "step25"),
+                  (211, 274, "step25"),
+                  (275, 306, "step25")
+              ]
+
+              groups.extend(
+                  (n, n + 63, "step27")
+                  for n in range(307, 1587, 64)
+              )
+
+              for lo, hi, protocol in groups:
+
+                  if hi < first or lo > last:
+                      continue
+
+                  print(f"AUDITING RANGE {lo}-{hi}", flush=True)
+
+                  if protocol == "step25":
+                      tag = (
+                          "skyvern-python-fullsuite-raw-evidence-"
+                          f"{lo:03d}-{hi:03d}"
+                      )
+                      mode = "batch"
+
+                  else:
+                      recovery_prefix = (
+                          "skyvern-step28-recovery-"
+                          f"{lo:04d}-{hi:04d}-source-"
+                      )
+
+                      recovery_tags = [
+                          t for t in releases
+                          if t.startswith(recovery_prefix)
+                      ]
+
+                      require(
+                          len(recovery_tags) <= 1,
+                          f"Multiple recovery releases for {lo}-{hi}"
+                      )
+
+                      if recovery_tags:
+                          tag = recovery_tags[0]
+                          mode = "recovery"
+                      else:
+                          tag = (
+                              "skyvern-step27-raw-evidence-"
+                              f"{lo:04d}-{hi:04d}"
+                          )
+                          mode = "individual"
+
+                  require(
+                      tag in releases,
+                      f"Release not found: {tag}"
+                  )
+
+                  rid = releases[tag]["id"]
+
+                  assets = api(
+                      f"repos/{repo}/releases/{rid}/assets?per_page=100"
+                  )
+
+                  assets = {
+                      a["name"]: a for a in assets
+                  }
+
+                  if mode == "individual":
+                      names = [
+                          f"run-{n:04d}.zip"
+                          for n in range(lo, hi + 1)
+                      ]
+
+                  elif mode == "recovery":
+                      names = [
+                          name for name in assets
+                          if name.startswith("Skyvern_Raw_")
+                          and name.endswith(".zip")
+                      ]
+
+                      require(
+                          len(names) == 1,
+                          "Recovery archive count mismatch"
+                      )
+
+                  else:
+                      names = [
+                          name for name in assets
+                          if name.startswith("Skyvern_Python_FullSuite_Raw_")
+                          and name.endswith(".zip")
+                      ]
+
+                      require(names, "No Step 25 archives found")
+
+                  group_verified = set()
+
+                  for name in sorted(names):
+
+                      checksum_name = name + ".sha256"
+
+                      require(
+                          name in assets and checksum_name in assets,
+                          f"Missing ZIP or checksum: {name}"
+                      )
+
+                      runs, checksum, file_count = verify_archive(
+                          tag, assets[name], assets[checksum_name]
+                      )
+
+                      for n in runs:
+
+                          require(
+                              lo <= n <= hi,
+                              f"Unexpected repetition {n}"
+                          )
+
+                          require(
+                              n not in group_verified,
+                              f"Duplicate archived repetition {n}"
+                          )
+
+                          group_verified.add(n)
+
+                          if n in expected:
+                              require(
+                                  n not in verified,
+                                  f"Duplicate canonical run {n}"
+                              )
+
+                              verified[n] = {
+                                  "run_number": n,
+                                  "release": tag,
+                                  "archive": name,
+                                  "sha256": checksum
+                              }
+
+                      archive_records.append({
+                          "release": tag,
+                          "archive": name,
+                          "sha256": checksum,
+                          "verified_original_files": file_count,
+                          "runs": runs
+                      })
+
+                      print(
+                          "VERIFIED:", name,
+                          "Repetitions:", len(runs),
+                          flush=True
+                      )
+
+                  require(
+                      group_verified == set(range(lo, hi + 1)),
+                      f"Coverage mismatch for {lo}-{hi}"
+                  )
+
+          except Exception as e:
+              errors.append(str(e))
+              print("AUDIT ERROR:", str(e), flush=True)
+
+          finally:
+              missing = sorted(expected - set(verified))
+
+              report = {
+                  "source_commit": sha,
+                  "first_run": first,
+                  "last_run": last,
+                  "expected_repetitions": len(expected),
+                  "verified_repetitions": len(verified),
+                  "missing_or_not_yet_verified": missing,
+                  "errors": errors,
+                  "archives": archive_records,
+                  "audit_passed": not missing and not errors
+              }
+
+              Path("master-backup-audit.json").write_text(
+                  json.dumps(report, indent=2)
+              )
+
+              with open(
+                  "master-backup-inventory.csv",
+                  "w",
+                  newline="",
+                  encoding="utf-8"
+              ) as f:
+                  writer = csv.DictWriter(
+                      f,
+                      fieldnames=[
+                          "run_number",
+                          "release",
+                          "archive",
+                          "sha256"
+                      ]
+                  )
+
+                  writer.writeheader()
+
+                  for n in sorted(verified):
+                      writer.writerow(verified[n])
+
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("# Master Backup Audit\n\n")
+                  f.write(
+                      f"- Verified: {len(verified)}/{len(expected)}\n"
+                  )
+                  f.write(f"- Missing or unverified: {missing}\n")
+                  f.write(f"- Errors: {errors}\n")
+                  f.write(f"- Audit passed: {report['audit_passed']}\n")
+
+              print(
+                  "VERIFIED:", len(verified), "/", len(expected)
+              )
+
+          if missing or errors:
+              raise SystemExit(1)
+
+          print("MASTER BACKUP AUDIT PASSED")
+          PY
+
+      - name: Upload master backup audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skyvern-Master-Backup-Audit-${{ github.run_id }}
+          path: |
+            master-backup-audit.json
+            master-backup-inventory.csv
+          retention-days: 90
+          if-no-files-found: warn
