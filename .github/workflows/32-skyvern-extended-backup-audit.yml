@@ -1,229 +1,253 @@
-name: Skyvern Duplicate-Aware Evidence Recovery (Step 31)
-run-name: Resolve Skyvern Step 29 batch ${{ inputs.first_run_number }}
+name: Skyvern Extended Backup Audit (Step 32)
+run-name: Audit Skyvern runs ${{ inputs.first_run_number }}-${{ inputs.last_run_number }}
+
 on:
   workflow_dispatch:
     inputs:
-      source_run_id:
-        description: 'Original Step 29 GitHub Actions run ID'
-        type: string
-        required: true
-        default: '49609728814'
       first_run_number:
-        description: 'Original Step 29 batch first repetition (e.g. 1715)'
+        description: 'First Step 29 batch start'
         type: number
         required: true
-        default: 1715
-      confirm_public_release:
-        description: 'I confirm these research logs may be published in a public release'
-        type: boolean
+        default: 1587
+      last_run_number:
+        description: 'Last repetition (end of batch, or 5000)'
+        type: number
         required: true
-        default: false
+        default: 2866
+
 permissions:
-  actions: read
-  contents: write
+  contents: read
+
 concurrency:
-  group: skyvern-step31-evidence-recovery
+  group: skyvern-extended-backup-audit
   cancel-in-progress: false
+
 jobs:
-  recover:
+  audit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 350
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      SOURCE: ${{ inputs.source_run_id }}
       FIRST: ${{ inputs.first_run_number }}
-      CONFIRM: ${{ inputs.confirm_public_release }}
+      LAST: ${{ inputs.last_run_number }}
       EXPECTED_SHA: dca0f98fe76cbb4bb0e7824c53dffe8a26ac68fb
     steps:
-      - name: Recover existing artifacts without running tests
+      - name: Audit canonical Step 29 and Step 31 archives
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import csv, hashlib, json, os, re, subprocess, tempfile, time, zipfile
-          from collections import Counter, defaultdict
+          import urllib.request, urllib.error
           from pathlib import Path
+
+          repo = os.environ["GH_REPO"]
+          sha = os.environ["EXPECTED_SHA"]
+          first, last = int(os.environ["FIRST"]), int(os.environ["LAST"])
+          verified, archives, errors = {}, [], []
+          resolved = set()
 
           def require(ok, message):
               if not ok:
                   raise RuntimeError(message)
 
-          def gh(*args, retry=False):
-              for attempt in range(3 if retry else 1):
-                  p = subprocess.run(['gh', *args], text=True, capture_output=True)
-                  if p.returncode == 0:
-                      return p.stdout.strip()
-                  msg = p.stderr + '\n' + p.stdout
-                  print(msg, flush=True)
-                  if re.search(r'rate.limit|HTTP (403|429)|\b403 Forbidden\b', msg, re.I):
-                      raise RuntimeError('Rate limit or forbidden response: stop; retry only after GitHub permits.')
-                  if not retry or attempt == 2 or not re.search(r'HTTP 50[0234]|timeout|timed out|connection reset|unexpected EOF', msg, re.I):
-                      raise RuntimeError('GitHub command failed: ' + ' '.join(args))
-                  time.sleep(15 * 2 ** attempt)
+          def api(endpoint):
+              p = subprocess.run(
+                  ["gh", "api", "--paginate", endpoint, "--jq", ".[] | @json"],
+                  text=True, capture_output=True
+              )
+              require(p.returncode == 0, "GitHub API failed: " + p.stderr)
+              return [json.loads(x) for x in p.stdout.splitlines() if x.strip()]
 
-          def digest(p):
-              with p.open('rb') as f:
-                  return hashlib.file_digest(f, 'sha256').hexdigest()
+          def digest(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
 
-          def jsonl(p):
-              return [json.loads(x) for x in p.read_text(encoding='utf-8').splitlines() if x.strip()]
+          def download(asset, dest):
+              url = asset["browser_download_url"]
+              require(url.startswith(f"https://github.com/{repo}/releases/download/"),
+                      "Unexpected asset URL")
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent":"Skyvern-Evidence-Audit"})
+                      with urllib.request.urlopen(req, timeout=120) as r, dest.open("wb") as f:
+                          while chunk := r.read(1024*1024):
+                              f.write(chunk)
+                      require(dest.stat().st_size == asset["size"], "Asset size mismatch")
+                      return
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (500, 502, 503, 504) or attempt == 2:
+                          raise
+                  except (urllib.error.URLError, TimeoutError, ConnectionError):
+                      if attempt == 2:
+                          raise
+                  time.sleep(15 * 2**attempt)
 
-          def rows(p):
-              with p.open(newline='', encoding='utf-8') as f:
-                  return list(csv.DictReader(f))
+          def verify_archive(tag, asset, check, lo, hi, source, recovery):
+              with tempfile.TemporaryDirectory() as tmp:
+                  root = Path(tmp)
+                  a, c = root/"evidence.zip", root/"checksum.txt"
+                  download(check, c)
+                  download(asset, a)
+                  actual = digest(a)
+                  require(c.read_text().split()[0] == actual, "ZIP checksum mismatch")
+                  if asset.get("digest"):
+                      require(asset["digest"] == "sha256:" + actual, "GitHub digest mismatch")
+                  with zipfile.ZipFile(a) as z:
+                      names = z.namelist()
+                      require(len(names) == len(set(names)), "Duplicate ZIP entries")
+                      m = json.loads(z.read("evidence_manifest.json"))
+                      require(m["source_commit"] == sha and str(m["source_workflow_run_id"]) == source,
+                              "Source identity mismatch")
+                      require(m["first_run_number"] == lo and m["last_run_number"] == hi,
+                              "Manifest range mismatch")
+                      require(not m.get("missing_runs"), "Manifest has missing runs")
+                      require(not m.get("unresolved_duplicate_runs"), "Unresolved duplicate runs")
+                      records = m["original_files"]
+                      listed = set()
+                      for r in records:
+                          name = "Original_Artifacts/" + r["file"]
+                          require(name not in listed, "Duplicate manifest file")
+                          listed.add(name)
+                          h, size = hashlib.sha256(), 0
+                          with z.open(name) as f:
+                              while chunk := f.read(1024*1024):
+                                  h.update(chunk)
+                                  size += len(chunk)
+                          require(h.hexdigest() == r["sha256"] and size == r["bytes"],
+                                  "Original file integrity mismatch: " + name)
+                      require(listed == {n for n in names if not n.endswith("/") and n != "evidence_manifest.json"},
+                              "ZIP file inventory mismatch")
+                      selected = m["validated_runs"]
+                      by_run = {int(r["run_number"]): r for r in selected}
+                      require(len(selected) == len(by_run) and set(by_run) == set(range(lo, hi+1)),
+                              "Canonical coverage mismatch")
+                      duplicates = set(m.get("duplicate_complete_runs", []))
+                      if recovery:
+                          require(duplicates == set(m.get("resolved_duplicate_runs", [])),
+                                  "Duplicate resolution coverage mismatch")
+                          resolutions = m.get("duplicate_resolution", [])
+                          require(len(resolutions) == len(duplicates) and
+                                  {int(r["run_number"]) for r in resolutions} == duplicates,
+                                  "Missing duplicate resolution records")
+                          for r in resolutions:
+                              n = int(r["run_number"])
+                              chosen = r["selected"]
+                              alternatives = r["alternate_valid_attempts"]
+                              require(chosen == by_run[n] and alternatives and
+                                      all(int(x["run_number"]) == n and int(x["attempt"]) > int(chosen["attempt"])
+                                          for x in alternatives), "Earliest-valid selection mismatch")
+                              for candidate in [chosen] + alternatives:
+                                  require("Original_Artifacts/" + candidate["artifact"] +
+                                          "/run-config.json" in listed, "Alternate evidence missing")
+                      else:
+                          require(not duplicates, "Ordinary archive has duplicate valid attempts")
+                      required = ["run-config.json", "suite-summary.json", "outcomes-long.csv",
+                                  "partial-wide.csv", "failure-summary.csv", "phase-reports.jsonl",
+                                  "collected-nodeids.jsonl", "full-suite-pytest.log"]
+                      inventory = []
+                      for n, r in sorted(by_run.items()):
+                          artifact = r["artifact"]
+                          match = re.fullmatch(r"skyvern-step29-shard(\d+)-slot(\d+)-(\d+)-(\d+)", artifact)
+                          require(match is not None, "Invalid source artifact name")
+                          shard, slot, sid, attempt = map(int, match.groups())
+                          require(0 <= shard < 16 and 0 <= slot < 4 and str(sid) == source
+                                  and lo + 4*shard + slot == n, "Artifact mapping mismatch")
+                          base = "Original_Artifacts/" + artifact + "/"
+                          require(all(base + f in listed for f in required), "Required original files missing")
+                          cfg = json.loads(z.read(base+"run-config.json"))
+                          summ = json.loads(z.read(base+"suite-summary.json"))
+                          require(cfg["source_commit"] == sha and cfg["run_number"] == n
+                                  and str(cfg["github_run_id"]) == source and int(cfg["github_run_attempt"]) == attempt
+                                  and cfg["runner_protocol"] == "step27_four_suites_v1", "Configuration mismatch")
+                          require(summ["complete_suite_run"] is True and summ["run_number"] == n
+                                  and summ["inventory_verified"] is True and not summ["timed_out"]
+                                  and summ["pytest_exit_code"] in (0,1) and summ["bad_jsonl_lines"] == 0,
+                                  "Incomplete archived execution")
+                          counts = r["counts"]
+                          require(set(counts).issubset({"1","0","S","N"}) and sum(counts.values()) == 35776
+                                  and counts.get("N",0) == 0 and
+                                  all(counts.get(k,0) == summ[f] for k,f in
+                                      [("1","passed"),("0","failed"),("S","skipped"),("N","missing")]),
+                                  "Outcome total mismatch")
+                          require(r["config_sha256"] == cfg["config_sha256"] == summ["config_sha256"],
+                                  "Configuration fingerprint mismatch")
+                          inventory.append({"run_number": n, "release":tag, "archive":asset["name"],
+                                            "archive_sha256":actual, "selected_artifact":artifact,
+                                            "config_sha256":cfg["config_sha256"], "passed":counts.get("1",0),
+                                            "failed":counts.get("0",0), "skipped":counts.get("S",0)})
+                      return inventory, duplicates, actual, len(listed)
 
-          repo, source, sha = (os.environ[k] for k in ('GH_REPO','SOURCE','EXPECTED_SHA'))
-          first = int(os.environ['FIRST'])
-          last = min(first + 63, 5000)
-          require(os.environ['CONFIRM'].lower() == 'true', 'Public archive confirmation required')
-          require(source.isdigit(), 'Invalid source run ID')
-          require(1587 <= first <= 5000 and (first-1587)%64 == 0, 'Invalid Step 29 batch start')
-          expected = set(range(first,last+1))
-          tag = f'skyvern-step31-recovery-{first:04d}-{last:04d}-source-{source}'
-          archive_name = f'Skyvern_Step31_Raw_{first:04d}-{last:04d}_Source_{source}.zip'
-          checksum_name = archive_name + '.sha256'
-          pat = re.compile(r'skyvern-step29-shard(\d+)-slot(\d+)-(\d+)-(\d+)')
-
-          def validate(folder, number, attempt):
-              s = json.loads((folder/'suite-summary.json').read_text())
-              c = json.loads((folder/'run-config.json').read_text())
-              require(s['complete_suite_run'] is True and s['inventory_verified'] is True and s['timed_out'] is False and s['pytest_exit_code'] in (0,1) and s['bad_jsonl_lines']==0, 'Incomplete execution')
-              require(int(s['run_number'])==int(c['run_number'])==number and c['source_commit']==sha and c['runner_protocol']=='step27_four_suites_v1', 'Run or protocol mismatch')
-              require(str(c['github_run_id'])==source and int(c['github_run_attempt'])==attempt, 'Source workflow or attempt mismatch')
-              require((folder/'full-suite-pytest.log').stat().st_size>0, 'Empty original log')
-              ids = jsonl(folder/'collected-nodeids.jsonl')
-              data = rows(folder/'outcomes-long.csv')
-              normalized = ['tests/'+n if n.startswith('unit/') else n for n in ids]
-              require(len(ids)==len(set(ids))==len(set(normalized))==len(data)==35776, 'Inventory size/uniqueness mismatch')
-              prefix = 'tests/unit/browser_extension/test_relay.py::test_client_nonce_must_be_unpadded_base64url_for_exactly_32_bytes['
-              fixed = {prefix+p+']' for p in ('short','!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!','AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB')}
-              dynamic = {n for n in normalized if n.startswith(prefix) and n not in fixed}
-              stable = sorted(n for n in normalized if n not in dynamic)
-              stable_hash = hashlib.sha256(json.dumps(stable,ensure_ascii=False).encode()).hexdigest()
-              require(len(dynamic)==3 and len(stable)==35773 and stable_hash==c['stable_inventory_sha256']=='ceaf5226500a321838b802cac833522347f54e483911b7f490cf62243ca211fa', 'Stable inventory mismatch')
-              phase = defaultdict(list)
-              for r in jsonl(folder/'phase-reports.jsonl'):
-                  require(r['outcome'] in ('passed','failed','skipped'), 'Invalid phase outcome')
-                  phase[r['nodeid']].append(r)
-              require(set(phase).issubset(set(ids)), 'Unexpected phase ID')
-              wide = rows(folder/'partial-wide.csv')
-              failures = rows(folder/'failure-summary.csv')
-              require(len(wide)==len(failures)==len(data), 'CSV length mismatch')
-              counts, idx, seen = Counter(), 0, set()
-              for raw,n,r,w,f in zip(ids,normalized,data,wide,failures):
-                  if n in dynamic:
-                      idx+=1
-                      n=prefix+f'generated-param-slot-{idx}]'
-                  require(n not in seen, 'Duplicate canonical test ID')
-                  seen.add(n)
-                  require(r['test_id']==n and r['actual_pytest_nodeid']==raw and r['sha']==sha and int(r['run_number'])==number and r['setting']=='full_suite' and r['config_sha256']==c['config_sha256']==s['config_sha256'], 'Outcome metadata mismatch')
-                  ps=phase[raw]
-                  v='0' if any(x['outcome']=='failed' for x in ps) else 'S' if any(x['outcome']=='skipped' for x in ps) else '1' if all(any(x['phase']==p and x['outcome']=='passed' for x in ps) for p in ('setup','call','teardown')) else 'N'
-                  require(r['outcome']==v and w['test_id']==n and w['sha']==sha and w[f'run_{number}']==v, 'Outcome mismatch')
-                  fail=v=='0'
-                  require(f['test_name']==n and int(f['fail_runs_count'])==int(fail) and f['first_failing_run']==f['all_failing_runs']==(str(number) if fail else ''), 'Failure summary mismatch')
-                  counts[v]+=1
-              require(counts['N']==0 and all(counts[k]==s[v] for k,v in [('1','passed'),('0','failed'),('S','skipped'),('N','missing')]), 'Missing or mismatched outcomes')
-              return {'run_number':number,'counts':dict(counts),'config_sha256':c['config_sha256']}
-
-          # Query once, then download all original execution artifacts together.
-          meta=json.loads(gh('api',f'repos/{repo}/actions/runs/{source}',retry=True))
-          require(meta['status']=='completed' and meta['path'].split('@')[0].endswith('/29-skyvern-optimized-full-suite.yml'), 'Source must be a completed Step 29 workflow')
-          items=[json.loads(x) for x in gh('api','--paginate',f'repos/{repo}/actions/runs/{source}/artifacts?per_page=100','--jq','.artifacts[] | @json',retry=True).splitlines() if x.strip()]
-          originals=[]
-          for a in items:
-              m=pat.fullmatch(a['name'])
-              if m:
-                  sh,sl,rid,attempt=map(int,m.groups())
-                  require(str(rid)==source and 0<=sh<16 and 0<=sl<4 and first+4*sh+sl in expected,'Unexpected artifact mapping')
-                  require(not a['expired'],'Original artifact expired: '+a['name'])
-                  originals.append((a,first+4*sh+sl,attempt))
-          require(originals,'No original execution artifacts found')
-          originals.sort(key=lambda x:(x[1],x[2],x[0]['id']))
-          require(len({a['name'] for a,n,t in originals})==len(originals), 'Repeated artifact name in API response')
-          require(len({a['id'] for a,n,t in originals})==len(originals), 'Repeated artifact ID in API response')
-          root=Path('original'); root.mkdir()
-          # No blind retries on partial directory downloads; originals remain in Actions.
-          gh('run','download',source,'--repo',repo,'--pattern','skyvern-step29-shard*-slot*-'+source+'-*','--dir',str(root))
-          valid=defaultdict(list); diagnostics=[]
-          for a,n,attempt in sorted(originals,key=lambda x:(x[1],x[2],x[0]['id'])):
-              folder=root/a['name']
-              require(folder.is_dir(),'Missing downloaded artifact: '+a['name'])
-              try:
-                  stats=validate(folder,n,attempt)
-              except Exception as e:
-                  diagnostics.append({'run_number':n,'artifact':a['name'],'attempt':attempt,'error':str(e)})
-              else:
-                  valid[n].append(dict(stats,artifact=a['name'],attempt=attempt,artifact_id=a['id']))
-              print('Inspected',n,a['name'],flush=True)
-          # Select by execution attempt number, never by pass/fail outcome.
-          # Keep every original artifact, including alternate valid attempts.
-          duplicates=sorted(n for n,v in valid.items() if len(v)>1)
-          missing=sorted(expected-set(valid))
-          selected={}
-          resolution=[]
-          unresolved=[]
-          for n in sorted(valid):
-              candidates=sorted(valid[n],key=lambda v:(v['attempt'],v['artifact_id']))
-              if len({v['attempt'] for v in candidates})!=len(candidates):
-                  unresolved.append(n)
-                  continue
-              selected[n]=candidates[0]
-              if len(candidates)>1:
-                  resolution.append({
-                      'run_number':n,
-                      'selected':candidates[0],
-                      'alternate_valid_attempts':candidates[1:]
-                  })
-          accepted=sorted(selected)
-          print('Selection: earliest valid GitHub attempt; independent of test outcomes',flush=True)
-          print('Resolved duplicates:',[r['run_number'] for r in resolution],flush=True)
-          print('Missing:',missing,'Unresolved:',unresolved,flush=True)
-          files=[{'file':str(p.relative_to(root)), 'sha256':digest(p), 'bytes':p.stat().st_size} for p in sorted(root.rglob('*')) if p.is_file()]
-          manifest={'source_commit':sha,'source_workflow_run_id':source,'first_run_number':first,'last_run_number':last,'selection_policy':'Earliest complete valid GitHub workflow attempt per repetition, independent of outcomes; retain all original attempts; count one selected result per run number.','validated_runs':[selected[n] for n in accepted],'duplicate_complete_runs':duplicates,'resolved_duplicate_runs':[r['run_number'] for r in resolution],'duplicate_resolution':resolution,'unresolved_duplicate_runs':unresolved,'missing_runs':missing,'diagnostics':diagnostics,'original_artifact_metadata':[a for a,n,t in originals],'original_files':files}
-          Path('recovery-summary.json').write_text(json.dumps({k:v for k,v in manifest.items() if k not in ('original_files','original_artifact_metadata')},indent=2))
-          archive=Path(archive_name)
-          with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=3,allowZip64=True) as z:
-              for rec in files:
-                  z.write(root/rec['file'],'Original_Artifacts/'+rec['file'])
-              z.writestr('evidence_manifest.json',json.dumps(manifest,indent=2))
-          with zipfile.ZipFile(archive) as z:
-              require(z.testzip() is None,'Local ZIP integrity failure')
-          require(archive.stat().st_size<2*1024**3,'Release asset exceeds size limit')
-          # Separate recovery release: never replace original Step 29 archives.
-          tags=gh('api','--paginate',f'repos/{repo}/releases?per_page=100','--jq','.[].tag_name',retry=True).splitlines()
-          if tag not in tags:
-              gh('release','create',tag,'--repo',repo,'--target',os.environ['GITHUB_SHA'],'--title',f'Skyvern Step 31 duplicate-aware recovery {first}-{last}','--notes','Original Step 29 evidence; all attempts preserved. Count only selected validated_runs in manifest. Earliest valid attempt selected independent of outcomes. Supersedes earlier partial manifests for this range; no original releases overwritten.','--prerelease')
-          assets={a['name'] for a in json.loads(gh('release','view',tag,'--repo',repo,'--json','assets',retry=True))['assets']}
-          if archive_name not in assets:
-              gh('release','upload',tag,str(archive),'--repo',repo)
-          with tempfile.TemporaryDirectory() as tmp:
-              gh('release','download',tag,'--repo',repo,'--pattern',archive_name,'--dir',tmp)
-              remote=Path(tmp)/archive_name
-              with zipfile.ZipFile(remote) as z:
-                  require(z.testzip() is None,'Remote ZIP integrity failure')
-                  remote_manifest=json.loads(z.read('evidence_manifest.json'))
-                  require(remote_manifest==manifest,'Existing release differs: refusing overwrite')
-                  for rec in files:
-                      require(hashlib.sha256(z.read('Original_Artifacts/'+rec['file'])).hexdigest()==rec['sha256'],'Remote file mismatch')
-              checksum=digest(remote)
-          Path(checksum_name).write_text(f'{checksum}  {archive_name}\n')
-          if checksum_name not in assets:
-              gh('release','upload',tag,checksum_name,'--repo',repo)
-          with tempfile.TemporaryDirectory() as tmp:
-              gh('release','download',tag,'--repo',repo,'--pattern',checksum_name,'--dir',tmp)
-              require((Path(tmp)/checksum_name).read_text().split()[0]==checksum,'Remote checksum mismatch')
-          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
-              f.write(f'## Recovered {len(accepted)}/{len(expected)} canonical valid repetitions\n\nMissing: {missing}\n\nResolved duplicates: {[r["run_number"] for r in resolution]}\n\nUnresolved duplicates: {unresolved}\n\nDiagnostics: {len(diagnostics)}\n\nRelease: https://github.com/{repo}/releases/tag/{tag}\n')
-          require(not missing and not unresolved and len(accepted)==len(expected),'Archive saved, but coverage needs review')
-          print('RECOVERY VERIFIED:',len(accepted))
+          try:
+              require(1587 <= first <= last <= 5000 and (first-1587)%64 == 0
+                      and (last == 5000 or (last-1586)%64 == 0), "Use aligned batch boundaries")
+              releases = {r["tag_name"]: r for r in api(f"repos/{repo}/releases?per_page=100") if not r["draft"]}
+              for lo in range(first,last+1,64):
+                  hi = min(lo+63,last)
+                  try:
+                      rp = f"skyvern-step31-recovery-{lo:04d}-{hi:04d}-source-"
+                      bp = f"skyvern-step29-raw-evidence-{lo:04d}-{hi:04d}-source-"
+                      candidates = sorted(t for t in releases if t.startswith(rp))
+                      recovery = bool(candidates)
+                      if not recovery:
+                          candidates = sorted(t for t in releases if t.startswith(bp))
+                      require(len(candidates)==1, f"Expected one canonical release, found {candidates}")
+                      tag = candidates[0]
+                      suffix = tag[len(rp if recovery else bp):]
+                      match = re.fullmatch(r"(\d+)" if recovery else r"(\d+)-attempt-(\d+)", suffix)
+                      require(match is not None, "Unexpected release tag")
+                      source = match.group(1)
+                      rid = releases[tag]["id"]
+                      assets = {a["name"]:a for a in api(f"repos/{repo}/releases/{rid}/assets?per_page=100")}
+                      name = (f"Skyvern_Step31_Raw_{lo:04d}-{hi:04d}_Source_{source}.zip" if recovery
+                              else f"Skyvern_Raw_{lo:04d}-{hi:04d}_Source_{source}.zip")
+                      require(name in assets and name+".sha256" in assets, "Archive or checksum missing")
+                      rows, dups, checksum, file_count = verify_archive(tag, assets[name], assets[name+".sha256"],
+                                                                         lo,hi,source,recovery)
+                      require(not (set(verified) & {r["run_number"] for r in rows}), "Cross-batch duplicate")
+                      verified.update({r["run_number"]:r for r in rows})
+                      resolved.update(dups)
+                      archives.append({"release":tag,"archive":name,"sha256":checksum,"files_verified":file_count,
+                                       "first":lo,"last":hi,"resolved_duplicate_runs":sorted(dups)})
+                      print(f"VERIFIED {lo}-{hi}: {len(rows)} canonical runs",flush=True)
+                  except Exception as e:
+                      errors.append({"first":lo,"last":hi,"error":str(e)})
+                      print("AUDIT ERROR:",errors[-1],flush=True)
+                      # Stop on API limits or authorization failures; never bypass them.
+                      if re.search(r"rate.limit|HTTP Error (403|429)|403 Forbidden|429 Too Many",str(e),re.I):
+                          break
+          except Exception as e:
+              errors.append({"error":str(e)})
+          finally:
+              missing=sorted(set(range(first,last+1))-set(verified))
+              report={"source_commit":sha,"first_run":first,"last_run":last,
+                      "expected_repetitions":last-first+1,"verified_repetitions":len(verified),
+                      "missing_or_not_yet_verified":missing,"resolved_duplicate_runs":sorted(resolved),
+                      "errors":errors,"archives":archives,"audit_passed":not missing and not errors}
+              Path("extended-backup-audit.json").write_text(json.dumps(report,indent=2))
+              fields=["run_number","release","archive","archive_sha256","selected_artifact","config_sha256",
+                      "passed","failed","skipped"]
+              with open("extended-backup-inventory.csv","w",newline="") as f:
+                  w=csv.DictWriter(f,fieldnames=fields)
+                  w.writeheader()
+                  w.writerows(verified[n] for n in sorted(verified))
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+                  f.write(f"## Extended backup audit\n\nVerified: {len(verified)}/{last-first+1}\n\n"
+                          f"Resolved duplicates: {sorted(resolved)}\n\nUnverified count: {len(missing)}\n\n"
+                          f"Errors: {len(errors)}\n\nAudit passed: {report['audit_passed']}\n")
+              print("VERIFIED:",len(verified),"/",last-first+1,flush=True)
+          if missing or errors:
+              raise SystemExit(1)
           PY
-      - name: Upload recovery report
+
+      - name: Upload extended audit reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Skyvern-Step31-Recovery-${{ github.run_id }}-${{ github.run_attempt }}
-          path: recovery-summary.json
+          name: Skyvern-Extended-Backup-Audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            extended-backup-audit.json
+            extended-backup-inventory.csv
           retention-days: 90
           if-no-files-found: warn
